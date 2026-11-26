@@ -1,0 +1,105 @@
+@import 'tailwindcss';
+
+/* Tokens from docs/DESIGN.md. Tailwind utilities are generated from these. */
+@theme {
+  --font-sans: 'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-serif: 'Fraunces', ui-serif, Georgia, serif;
+
+  --color-ink: #14201f;
+  --color-ink-2: #4a5654;
+  --color-ink-3: #7c8785;
+  --color-paper: #faf8f4;
+  --color-canvas: #f4f5f4;
+  --color-surface: #ffffff;
+  --color-line: #e3e1db;
+  --color-line-strong: #cfccc4;
+  --color-teal: #0e5e63;
+  --color-teal-ink: #0a4448;
+  --color-teal-wash: #e7f1f1;
+  --color-saffron: #e8771e;
+  --color-saffron-ink: #c4600f;
+
+  --color-st-open: #b45309;
+  --color-st-work: #1d4ed8;
+  --color-st-resolved: #a21caf;
+  --color-st-verified: #15803d;
+  --color-st-reopened: #c2410c;
+  --color-st-rejected: #6b7280;
+  --color-danger: #b91c1c;
+
+  --radius-ctl: 6px;
+  --radius-card: 10px;
+  --radius-sheet: 16px;
+
+  --shadow-float: 0 1px 2px rgb(20 32 31 / 0.06), 0 8px 24px rgb(20 32 31 / 0.12);
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+@layer base {
+  html {
+    -webkit-text-size-adjust: 100%;
+    text-rendering: optimizeLegibility;
+  }
+  body {
+    @apply bg-paper font-sans text-ink antialiased;
+    font-feature-settings: 'cv11', 'ss01';
+  }
+  :focus-visible {
+    outline: 2px solid var(--color-teal);
+    outline-offset: 2px;
+  }
+  button {
+    cursor: pointer;
+  }
+  button:disabled {
+    cursor: default;
+  }
+}
+
+@utility no-scrollbar {
+  scrollbar-width: none;
+  &::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+@utility tnum {
+  font-variant-numeric: tabular-nums;
+}
+
+@utility headline {
+  font-family: var(--font-serif);
+  font-variation-settings: 'opsz' 72;
+  letter-spacing: -0.015em;
+  line-height: 1.1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Leaflet: quiet the default chrome to match the system. */
+.leaflet-container {
+  font-family: var(--font-sans);
+  background: #e9e6df;
+}
+.leaflet-control-attribution {
+  font-size: 10px;
+  background: rgb(255 255 255 / 0.75) !important;
+}
+.leaflet-bar a {
+  color: var(--color-ink) !important;
+}
+.map-muted .leaflet-tile-pane {
+  /* Basemap stays quiet so issue pins carry the only colour on the map. */
+  filter: grayscale(1) contrast(0.92) brightness(1.04);
+}
+.issue-pin {
+  background: none;
+  border: none;
+}

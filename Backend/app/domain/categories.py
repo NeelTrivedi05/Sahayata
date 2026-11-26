@@ -31,7 +31,7 @@ CATEGORIES: dict[Category, CategoryInfo] = {
     Category.WATER_LEAK: CategoryInfo("Water leakage", "Water Supply", 28, 24),
     Category.DRAINAGE: CategoryInfo("Blocked drain", "Storm Water Drains", 26, 48),
     Category.ELECTRICAL_HAZARD: CategoryInfo(
-        "Exposed wire / electrical hazard", "Electrical", 40, 6
+        "Electrical hazard", "Electrical", 40, 6
     ),
     Category.OTHER: CategoryInfo("Other civic issue", "Ward Office", 15, 120),
 }
