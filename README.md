@@ -23,6 +23,11 @@
 
 ---
 
+> **Rebuild in progress (v2).** The Node.js and JSON-file backend has been replaced by a
+> single FastAPI + PostgreSQL/PostGIS server; see [Backend/README.md](Backend/README.md).
+> The frontend is being moved onto the new API next, and the BMC historical layer has been
+> removed. Sections below describe v1 and will be rewritten.
+
 ## 📋 Table of Contents
 
 - [Overview & Municipal Problem Statement](#-overview--municipal-problem-statement)

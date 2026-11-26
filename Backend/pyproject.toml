@@ -1,0 +1,26 @@
+[project]
+name = "sahayata-api"
+version = "2.0.0"
+requires-python = ">=3.11"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = ["alembic/versions"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "ASYNC"]
+ignore = ["B008"]  # FastAPI's Depends()/File() defaults are idiomatic
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+plugins = []
+ignore_missing_imports = true
+exclude = ["alembic/"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+markers = ["db: needs a running PostGIS database (DATABASE_URL)"]

@@ -1,6 +1,5 @@
 {
-  "venvPath": ".",
-  "venv": "venv",
-  "reportMissingImports": false,
-  "reportMissingModuleSource": false
+  "venvPath": "Backend",
+  "venv": ".venv",
+  "extraPaths": ["Backend"]
 }

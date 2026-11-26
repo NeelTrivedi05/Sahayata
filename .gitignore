@@ -30,3 +30,10 @@ pip_temp/
 *.sqlite
 *.sqlite3
 Backend/data/bmc_train.csv
+
+# Backend runtime
+.venv/
+Backend/media/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/

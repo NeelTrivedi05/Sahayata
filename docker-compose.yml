@@ -1,0 +1,22 @@
+# Local Postgres + PostGIS for Sahayata.  `docker compose up -d`
+# Creates two databases: sahayata (dev) and sahayata_test (integration tests).
+services:
+  db:
+    image: postgis/postgis:16-3.4
+    environment:
+      POSTGRES_USER: sahayata
+      POSTGRES_PASSWORD: sahayata  # local development only
+      POSTGRES_DB: sahayata
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./Backend/seed/create-test-db.sql:/docker-entrypoint-initdb.d/10-test-db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sahayata -d sahayata"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  pgdata:
