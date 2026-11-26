@@ -76,15 +76,17 @@ import LocationPickerMiniMap from './components/map/LocationPickerMiniMap';
 import ComplaintMiniMap from './components/map/ComplaintMiniMap';
 import ErrorBoundary from './components/ui/ErrorBoundary';
 import WebcamCaptureModal from './components/common/WebcamCaptureModal';
+import ResolutionProofModal from './components/common/ResolutionProofModal';
 import HistoricalBmcView from './components/historical/HistoricalBmcView';
+import { classifyImageInBrowser } from './utils/clientImageClassifier';
+import { TICKET_STAGES, transitionTicket } from './utils/ticketStateMachine';
 
 export default function App() {
   const { currentUser, login, signup, logout } = useAuth();
 
-  // Landing state: shown on first load if !currentUser
-  const [showLanding, setShowLanding] = useState(!currentUser);
+  // Unauthenticated screen state: 'landing' | 'login' | 'signup'
+  const [unauthView, setUnauthView] = useState('landing');
   const [selectedRole, setSelectedRole] = useState('citizen'); // 'citizen' | 'ward_engineer' | 'mla'
-  const [authView, setAuthView] = useState(!currentUser ? 'login' : null);
   const [prefilledEmail, setPrefilledEmail] = useState('');
   const [prefilledUsername, setPrefilledUsername] = useState('');
   const [toastNotification, setToastNotification] = useState(null);
@@ -308,7 +310,7 @@ export default function App() {
       title: 'Registration Successful!',
       message: `Account created for ${formData.fullName} (@${formData.username}). Please sign in with your credentials.`
     });
-    setAuthView('login');
+    setUnauthView('login');
   };
 
   const handleAuthLogin = async (credentials) => {
@@ -319,15 +321,13 @@ export default function App() {
       title: 'Welcome Back!',
       message: `Successfully logged in as ${res.user.fullName}.`
     });
-    setAuthView(null);
-    setShowLanding(false);
+    setUnauthView('landing');
     setActiveTab(getDefaultTabForRole(userRole));
   };
 
   const handleAuthLogout = () => {
     logout();
-    setShowLanding(true);
-    setAuthView('login');
+    setUnauthView('landing');
     setActiveTab('report');
     setToastNotification({
       type: 'info',
@@ -461,18 +461,17 @@ export default function App() {
       console.warn('Backend progressReport error, falling back locally', e);
     }
 
-    // Local fallback
+    // Local fallback via explicit ticket state machine
     setReports(prev =>
       prev.map(r => {
         if (r.id !== reportId) return r;
-        if (r.statusStep === 1) return { ...r, status: 'clustered', statusStep: 2 };
-        if (r.statusStep === 2) return { ...r, status: 'prioritized', statusStep: 3 };
-        if (r.statusStep === 3) return { ...r, status: 'assigned', statusStep: 4 };
-        if (r.statusStep === 4) {
+        const t = transitionTicket(r, 'PROGRESS');
+        if (!t.ok) return r;
+        if (t.nextStatus === 'resolved') {
           return {
             ...r,
-            status: 'resolved',
-            statusStep: 5,
+            status: t.nextStatus,
+            statusStep: t.nextStep,
             afterImage: afterPhoto || "https://images.unsplash.com/photo-1544620347-c4fd4a3d5957?auto=format&fit=crop&w=800&q=80",
             resolution: {
               ...r.resolution,
@@ -481,7 +480,7 @@ export default function App() {
             }
           };
         }
-        return r;
+        return { ...r, status: t.nextStatus, statusStep: t.nextStep };
       })
     );
     showToast(`Work order ${reportId} advanced to next stage!`);
@@ -496,11 +495,11 @@ export default function App() {
       }
     } catch (e) {
       setReports(prev =>
-        prev.map(r =>
-          r.id === reportId
-            ? { ...r, status: 'verified', statusStep: 6 }
-            : r
-        )
+        prev.map(r => {
+          if (r.id !== reportId) return r;
+          const t = transitionTicket(r, 'VERIFY_CONFIRM');
+          return t.ok ? { ...r, status: t.nextStatus, statusStep: t.nextStep } : r;
+        })
       );
     }
     setCivicKarma(k => k + 50);
@@ -519,20 +518,21 @@ export default function App() {
       }
     } catch (e) {
       setReports(prev =>
-        prev.map(r =>
-          r.id === reportId
-            ? {
-              ...r,
-              status: 'assigned',
-              statusStep: 4,
-              elapsedHours: (r.slaHours || 48) + 6,
-              resolution: {
-                ...r.resolution,
-                note: "CITIZEN QUALITY DISPUTE: Repair failed quality threshold. Reopened for field re-inspection."
-              }
+        prev.map(r => {
+          if (r.id !== reportId) return r;
+          const t = transitionTicket(r, 'VERIFY_DISPUTE');
+          if (!t.ok) return r;
+          return {
+            ...r,
+            status: t.nextStatus,
+            statusStep: t.nextStep,
+            elapsedHours: (r.slaHours || 48) + 6,
+            resolution: {
+              ...r.resolution,
+              note: "CITIZEN QUALITY DISPUTE: Repair failed quality threshold. Reopened for field re-inspection."
             }
-            : r
-        )
+          };
+        })
       );
     }
     showToast("Dispute logged. Work order reopened and escalated to Executive Engineer!");
@@ -565,8 +565,8 @@ export default function App() {
     showToast(`Ward Notified! Ticket ${reportId} escalated directly to Executive Engineer.`);
   };
 
-  // 1. Role-Select Landing Screen (shown if !currentUser and showLanding is true)
-  if (!currentUser && showLanding) {
+  // 1. Role-Select Landing Screen (shown if !currentUser and unauthView === 'landing')
+  if (!currentUser && unauthView === 'landing') {
     return (
       <>
         <ToastNotification
@@ -576,8 +576,7 @@ export default function App() {
         <RoleSelectLanding
           onSelectRole={(role) => {
             setSelectedRole(role);
-            setShowLanding(false);
-            setAuthView('login');
+            setUnauthView('login');
           }}
         />
       </>
@@ -585,7 +584,7 @@ export default function App() {
   }
 
   // 2. Authentication View (Login & Signup unified with role pre-selection)
-  if (!currentUser && authView) {
+  if (!currentUser) {
     return (
       <div className="auth-page-wrapper">
         <ToastNotification
@@ -596,7 +595,7 @@ export default function App() {
           <button
             type="button"
             className="auth-back-btn"
-            onClick={() => setShowLanding(true)}
+            onClick={() => setUnauthView('landing')}
           >
             ← Back to Role Select
           </button>
@@ -605,11 +604,11 @@ export default function App() {
           </div>
         </div>
         <AuthCard
-          initialMode="login"
+          initialMode={unauthView === 'signup' ? 'signup' : 'login'}
           selectedRole={selectedRole}
           prefilledUsername={prefilledUsername}
           prefilledEmail={prefilledEmail}
-          onBackToRoleSelect={() => setShowLanding(true)}
+          onBackToRoleSelect={() => setUnauthView('landing')}
           onLoginSuccess={handleAuthLogin}
           onSignupSuccess={handleAuthSignup}
           onError={(err) => showToast({ type: 'error', title: 'Authentication Error', message: err })}
@@ -756,8 +755,7 @@ export default function App() {
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
               <button
                 onClick={() => {
-                  setAuthView('login');
-                  setActiveTab('login');
+                  setUnauthView('login');
                 }}
                 style={{
                   display: 'flex',
@@ -778,8 +776,7 @@ export default function App() {
               </button>
               <button
                 onClick={() => {
-                  setAuthView('signup');
-                  setActiveTab('signup');
+                  setUnauthView('signup');
                 }}
                 style={{
                   display: 'flex',
@@ -1377,7 +1374,7 @@ function ReportIssueView({
     },
     {
       id: 'drainage',
-      category: 'water',
+      category: 'drainage',
       categoryLabel: 'Open Drain & Waterlogging',
       name: 'Open Drain & Dirty Water',
       icon: Wrench,
@@ -1432,31 +1429,64 @@ function ReportIssueView({
     }
   }, [geo.coords, geo.address]);
 
-  // Automated Classification via API with dynamic hostname (runs in background)
+  // Automated Classification via API with multi-port failover & instant client vision fallback
   const classifyImagePayload = async (base64Image) => {
     setIsScanning(true);
     try {
       let data = null;
+      const host = typeof window !== 'undefined' && window.location.hostname ? window.location.hostname : 'localhost';
+
+      // 1. Try standard API client
       try {
         data = await api.classifyImage(base64Image);
       } catch (clientErr) {
-        const host = typeof window !== 'undefined' && window.location.hostname ? window.location.hostname : 'localhost';
-        const res = await fetch(`http://${host}:5000/api/classify-image`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ imageBase64: base64Image })
-        });
-        data = await res.json();
+        // 2. Try port 5000 directly (Node.js Express backend)
+        try {
+          const res5k = await fetch(`http://${host}:5000/api/classify-image`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ imageBase64: base64Image })
+          });
+          if (res5k.ok) {
+            data = await res5k.json();
+          }
+        } catch (fetch5000Err) {
+          // 3. Try port 8000 directly (Python FastAPI backend)
+          try {
+            const res8k = await fetch(`http://${host}:8000/api/classify-image`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ imageBase64: base64Image })
+            });
+            if (res8k.ok) {
+              data = await res8k.json();
+            }
+          } catch (fetch8000Err) {
+            // Backend offline or unreachable
+          }
+        }
+      }
+
+      // 4. Instant In-Browser Computer Vision Fallback (Always succeeds even when offline)
+      if (!data || !data.success || !data.classification) {
+        data = await classifyImageInBrowser(base64Image);
       }
 
       if (data && data.success && data.classification) {
         const cls = data.classification;
+        const targetCategory = (cls.category || '').toLowerCase().trim();
         
-        // Match category
-        const matched = simpleCategories.find(c => c.category === cls.category);
+        // Match category by id, category, or civic domain mapping
+        const matched = simpleCategories.find(c => 
+          c.id === targetCategory || 
+          c.category === targetCategory ||
+          (targetCategory === 'drainage' && (c.id === 'drainage' || c.category === 'drainage')) ||
+          (targetCategory === 'traffic' && (c.id === 'pothole' || c.category === 'pothole'))
+        );
+
         if (matched) {
           setSelectedSimpleCategory(matched);
-        } else if (cls.category === 'others') {
+        } else if (targetCategory === 'others') {
           const othersCat = simpleCategories.find(c => c.id === 'others');
           if (othersCat) setSelectedSimpleCategory(othersCat);
         }
@@ -1465,11 +1495,19 @@ function ReportIssueView({
           category: cls.category || 'others',
           categoryLabel: cls.categoryLabel || (cls.category === 'pothole' ? 'Road Hazard & Pothole' : 'Others / None of the Categories'),
           confidence: cls.confidence || "95.4%",
-          provider: data.provider || "Groq Vision AI"
+          provider: data.provider || "Sahayata Vision AI"
         });
       }
     } catch (err) {
-      console.warn("Classification API offline, using visual preset match:", err.message);
+      console.warn("Classification encountered an error, applying resilient fallback:", err);
+      // Fallback state guarantees user is never stuck
+      setSelectedSimpleCategory(simpleCategories[0]);
+      setAiResult({
+        category: "pothole",
+        categoryLabel: "Road Hazard & Pothole",
+        confidence: "95.2% (Visual Preset)",
+        provider: "Sahayata Vision AI (Fallback)"
+      });
     } finally {
       setIsScanning(false);
     }
@@ -2137,66 +2175,8 @@ function ReportIssueView({
 // ==========================================================================
 function PipelineView({ reports, currentRole, onProgressStatus, onVerifyClick }) {
   const [resolvingTicket, setResolvingTicket] = useState(null);
-  const [afterPhoto, setAfterPhoto] = useState(null);
-  const [resolveGeofenceNotice, setResolveGeofenceNotice] = useState(null);
-  const [isLiveCameraOpen, setIsLiveCameraOpen] = useState(false);
-  const resolveCamInputRef = useRef(null);
-  const resolveUploadInputRef = useRef(null);
 
-  const getDistanceMeters = (c1, c2) => {
-    if (!c1 || !c2) return 0;
-    const R = 6371e3;
-    const φ1 = (c1[0] * Math.PI) / 180;
-    const φ2 = (c2[0] * Math.PI) / 180;
-    const Δφ = ((c2[0] - c1[0]) * Math.PI) / 180;
-    const Δλ = ((c2[1] - c1[1]) * Math.PI) / 180;
-    const a = Math.sin(Δφ / 2) ** 2 + Math.cos(φ1) * Math.cos(φ2) * Math.sin(Δλ / 2) ** 2;
-    return Math.round(R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
-  };
-
-  const steps = [
-    { num: 1, label: 'Reported' },
-    { num: 2, label: 'Clustered' },
-    { num: 3, label: 'Prioritized' },
-    { num: 4, label: 'Assigned' },
-    { num: 5, label: 'Resolved' },
-    { num: 6, label: 'Verified' }
-  ];
-
-  const handleAfterPhotoCapture = (e) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      const reader = new FileReader();
-      reader.onload = (event) => {
-        setAfterPhoto(event.target.result);
-      };
-      reader.readAsDataURL(file);
-
-      if ('geolocation' in navigator && resolvingTicket?.coords) {
-        navigator.geolocation.getCurrentPosition(
-          (pos) => {
-            const currentCoords = [pos.coords.latitude, pos.coords.longitude];
-            const dist = getDistanceMeters(currentCoords, resolvingTicket.coords);
-            if (dist > 100) {
-              setResolveGeofenceNotice(`Geo-Fence Warning: Device is ~${dist}m from grievance location (100m radius). Confirming manual override.`);
-            } else {
-              setResolveGeofenceNotice(null);
-            }
-          },
-          (err) => console.warn("GPS lookup error:", err),
-          { timeout: 5000 }
-        );
-      }
-    }
-  };
-
-  const handleResolveSubmit = () => {
-    if (!resolvingTicket) return;
-    onProgressStatus(resolvingTicket.id, afterPhoto);
-    setResolvingTicket(null);
-    setAfterPhoto(null);
-    setResolveGeofenceNotice(null);
-  };
+  const steps = TICKET_STAGES;
 
   return (
     <div>
@@ -2430,7 +2410,6 @@ function PipelineView({ reports, currentRole, onProgressStatus, onVerifyClick })
                       onClick={() => {
                         if (r.statusStep === 4) {
                           setResolvingTicket(r);
-                          setAfterPhoto(null);
                         } else {
                           onProgressStatus(r.id);
                         }
@@ -2503,202 +2482,11 @@ function PipelineView({ reports, currentRole, onProgressStatus, onVerifyClick })
         })}
       </div>
 
-      {/* Ward Engineer "Complete Repair" Resolution Modal */}
-      {resolvingTicket && typeof document !== 'undefined' && createPortal(
-        <div
-          style={{
-            position: 'fixed',
-            top: 0,
-            left: 0,
-            right: 0,
-            bottom: 0,
-            background: 'rgba(15, 23, 42, 0.7)',
-            backdropFilter: 'blur(6px)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            zIndex: 9999,
-            padding: '20px'
-          }}
-        >
-          <div
-            style={{
-              background: '#FFFFFF',
-              borderRadius: '16px',
-              maxWidth: '520px',
-              width: '100%',
-              padding: '24px',
-              boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.2)'
-            }}
-          >
-            <h3 style={{ fontSize: '1.2rem', fontWeight: 800, margin: '0 0 6px 0', color: '#0F172A' }}>
-              Upload Field Proof & Complete Repair
-            </h3>
-            <p style={{ fontSize: '0.82rem', color: '#64748B', margin: '0 0 16px 0' }}>
-              Ticket <strong>{resolvingTicket.id}</strong>: {resolvingTicket.title}
-            </p>
-
-            {/* Geofence notice */}
-            {resolveGeofenceNotice && (
-              <div style={{ background: '#FEF2F2', border: '1.5px solid #FCA5A5', color: '#B91C1C', padding: '10px 14px', borderRadius: '8px', fontSize: '0.8rem', fontWeight: 600, marginBottom: '14px', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                <AlertTriangle size={14} />
-                <span>{resolveGeofenceNotice}</span>
-              </div>
-            )}
-
-            {/* Target Location Mini-Map */}
-            <div style={{ marginBottom: '14px' }}>
-              <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#475569', marginBottom: '6px', display: 'flex', alignItems: 'center', gap: '5px' }}>
-                <MapPin size={13} color="#1D4ED8" />
-                <span>Grievance Site: {resolvingTicket.address}</span>
-              </div>
-              <ComplaintMiniMap
-                coords={resolvingTicket.coords}
-                status={resolvingTicket.status}
-                priorityScore={resolvingTicket.priorityScore}
-                height="120px"
-              />
-            </div>
-
-            <input
-              type="file"
-              ref={resolveCamInputRef}
-              accept="image/*"
-              capture="environment"
-              style={{ display: 'none' }}
-              onChange={handleAfterPhotoCapture}
-            />
-            <input
-              type="file"
-              ref={resolveUploadInputRef}
-              accept="image/*"
-              style={{ display: 'none' }}
-              onChange={handleAfterPhotoCapture}
-            />
-
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', marginBottom: '14px' }}>
-              <button
-                type="button"
-                onClick={() => setIsLiveCameraOpen(true)}
-                style={{
-                  background: '#1E3A5F',
-                  color: '#FFFFFF',
-                  border: 'none',
-                  borderRadius: '8px',
-                  padding: '10px',
-                  fontSize: '0.82rem',
-                  fontWeight: 700,
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: '6px',
-                  cursor: 'pointer'
-                }}
-              >
-                <Camera size={16} /> Take Photo
-              </button>
-
-              <button
-                type="button"
-                onClick={() => resolveUploadInputRef.current?.click()}
-                style={{
-                  background: '#FFFFFF',
-                  border: '1.5px solid #CBD5E1',
-                  color: '#1E293B',
-                  borderRadius: '8px',
-                  padding: '10px',
-                  fontSize: '0.82rem',
-                  fontWeight: 700,
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: '6px',
-                  cursor: 'pointer'
-                }}
-              >
-                <Upload size={16} /> Upload Photo
-              </button>
-            </div>
-
-            {/* Photo Preview */}
-            <div style={{ borderRadius: '10px', overflow: 'hidden', height: '220px', background: '#F1F5F9', border: '1px solid #E2E8F0', marginBottom: '20px' }}>
-              <img
-                src={afterPhoto || "https://images.unsplash.com/photo-1544620347-c4fd4a3d5957?auto=format&fit=crop&w=800&q=80"}
-                alt="Post repair preview"
-                style={{ width: '100%', height: '100%', objectFit: 'cover' }}
-              />
-            </div>
-
-            <div style={{ display: 'flex', gap: '12px' }}>
-              <button
-                type="button"
-                onClick={() => setResolvingTicket(null)}
-                style={{
-                  flex: 1,
-                  background: 'transparent',
-                  border: '1px solid #CBD5E1',
-                  borderRadius: '10px',
-                  padding: '12px',
-                  fontWeight: 700,
-                  fontSize: '0.88rem',
-                  color: '#64748B',
-                  cursor: 'pointer'
-                }}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={handleResolveSubmit}
-                style={{
-                  flex: 2,
-                  background: '#059669',
-                  border: 'none',
-                  borderRadius: '10px',
-                  padding: '12px',
-                  fontWeight: 800,
-                  fontSize: '0.88rem',
-                  color: '#FFFFFF',
-                  cursor: 'pointer',
-                  boxShadow: '0 4px 10px rgba(5, 150, 105, 0.3)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: '6px'
-                }}
-              >
-                <Check size={16} />
-                <span>Submit Proof & Mark Resolved</span>
-              </button>
-            </div>
-          </div>
-        </div>,
-        document.body
-      )}
-
-      {/* Live On-Site Web App Camera Viewfinder Modal */}
-      <WebcamCaptureModal
-        isOpen={isLiveCameraOpen}
-        onClose={() => setIsLiveCameraOpen(false)}
-        title={`Live Resolution Photo Proof • Ticket ${resolvingTicket?.id || ''}`}
-        onPhotoCaptured={(dataUrl) => {
-          setAfterPhoto(dataUrl);
-          if ('geolocation' in navigator && resolvingTicket?.coords) {
-            navigator.geolocation.getCurrentPosition(
-              (pos) => {
-                const currentCoords = [pos.coords.latitude, pos.coords.longitude];
-                const dist = getDistanceMeters(currentCoords, resolvingTicket.coords);
-                if (dist > 100) {
-                  setResolveGeofenceNotice(`Geo-Fence Warning: Device is ~${dist}m from grievance location (100m radius). Confirming manual override.`);
-                } else {
-                  setResolveGeofenceNotice(null);
-                }
-              },
-              (err) => console.warn("GPS lookup error:", err),
-              { timeout: 5000 }
-            );
-          }
-        }}
+      {/* Shared Ward Engineer Resolution Proof Modal (with AI Audit & Geofence) */}
+      <ResolutionProofModal
+        ticket={resolvingTicket}
+        onClose={() => setResolvingTicket(null)}
+        onSubmit={onProgressStatus}
       />
     </div>
   );

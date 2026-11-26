@@ -1,6 +1,27 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useReducer, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Camera, X, RefreshCw, AlertCircle, CheckCircle2, SwitchCamera } from 'lucide-react';
+import { Camera, X, RefreshCw, AlertCircle, SwitchCamera } from 'lucide-react';
+
+const INITIAL_CAMERA_STATE = {
+  status: 'loading', // 'idle' | 'loading' | 'streaming' | 'error'
+  stream: null,
+  error: null
+};
+
+function cameraReducer(state, action) {
+  switch (action.type) {
+    case 'STOPPED':
+      return { status: 'idle', stream: null, error: null };
+    case 'START_LOADING':
+      return { status: 'loading', stream: null, error: null };
+    case 'STREAM_READY':
+      return { status: 'streaming', stream: action.stream, error: null };
+    case 'STREAM_ERROR':
+      return { status: 'error', stream: null, error: action.error };
+    default:
+      return state;
+  }
+}
 
 /**
  * Reusable Web App Camera Modal
@@ -11,12 +32,13 @@ import { Camera, X, RefreshCw, AlertCircle, CheckCircle2, SwitchCamera } from 'l
  * - Uses createPortal to guarantee centering on the active screen viewport
  */
 export default function WebcamCaptureModal({ isOpen, onClose, onPhotoCaptured, title = "Live Camera Capture" }) {
-  const [stream, setStream] = useState(null);
-  const [error, setError] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const [cameraState, dispatch] = useReducer(cameraReducer, INITIAL_CAMERA_STATE);
+  const { stream, error, status: cameraStatus } = cameraState;
+  const loading = cameraStatus === 'loading';
   const [facingMode, setFacingMode] = useState('environment'); // 'environment' | 'user'
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
+  const streamRef = useRef(null);
 
   // Lock background body scroll when camera modal is active
   useEffect(() => {
@@ -29,6 +51,14 @@ export default function WebcamCaptureModal({ isOpen, onClose, onPhotoCaptured, t
       document.body.style.overflow = '';
     };
   }, [isOpen]);
+
+  const stopTracks = () => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach(track => track.stop());
+      streamRef.current = null;
+    }
+    dispatch({ type: 'STOPPED' });
+  };
 
   useEffect(() => {
     if (!isOpen) {
@@ -43,17 +73,9 @@ export default function WebcamCaptureModal({ isOpen, onClose, onPhotoCaptured, t
     };
   }, [isOpen, facingMode]);
 
-  const stopTracks = () => {
-    if (stream) {
-      stream.getTracks().forEach(track => track.stop());
-      setStream(null);
-    }
-  };
-
   const startCamera = async (mode) => {
-    setLoading(true);
-    setError(null);
     stopTracks();
+    dispatch({ type: 'START_LOADING' });
 
     try {
       if (!navigator?.mediaDevices?.getUserMedia) {
@@ -69,21 +91,20 @@ export default function WebcamCaptureModal({ isOpen, onClose, onPhotoCaptured, t
         audio: false
       });
 
-      setStream(mediaStream);
+      streamRef.current = mediaStream;
+      dispatch({ type: 'STREAM_READY', stream: mediaStream });
       if (videoRef.current) {
         videoRef.current.srcObject = mediaStream;
       }
     } catch (err) {
       console.error("WebcamCaptureModal error:", err);
+      let message = err.message || "Failed to access camera stream. Please check browser permissions.";
       if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
-        setError("Camera permission was denied. Please allow camera access in your browser address bar settings to take live photos.");
+        message = "Camera permission was denied. Please allow camera access in your browser address bar settings to take live photos.";
       } else if (err.name === 'NotFoundError' || err.name === 'DevicesNotFoundError') {
-        setError("No camera device was detected on your laptop/device. Please check your camera connection or use 'Upload Photo'.");
-      } else {
-        setError(err.message || "Failed to access camera stream. Please check browser permissions.");
+        message = "No camera device was detected on your laptop/device. Please check your camera connection or use 'Upload Photo'.";
       }
-    } finally {
-      setLoading(false);
+      dispatch({ type: 'STREAM_ERROR', error: message });
     }
   };
 

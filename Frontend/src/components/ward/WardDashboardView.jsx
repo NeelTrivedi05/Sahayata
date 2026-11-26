@@ -36,7 +36,7 @@ import { getReportBeforeImage, getReportAfterImage } from '../../data/civicData'
 import ComplaintMiniMap from '../map/ComplaintMiniMap';
 import { calculateTotalDuplicates } from '../../utils/deduplication';
 import WebcamCaptureModal from '../common/WebcamCaptureModal';
-import { auditResolutionPhoto } from '../../utils/aiResolutionAudit';
+import { useResolutionFlow } from '../../hooks/useResolutionFlow';
 
 export default function WardDashboardView({
   reports = [],
@@ -50,41 +50,22 @@ export default function WardDashboardView({
   const [timeFilter, setTimeFilter] = useState('30d');
   const [selectedReportForModal, setSelectedReportForModal] = useState(null);
   const [selectedClusterFilter, setSelectedClusterFilter] = useState(null);
-  const [geofenceWarning, setGeofenceWarning] = useState(null);
 
   // Live Web App Camera Modal state
   const [isLiveCameraModalOpen, setIsLiveCameraModalOpen] = useState(false);
   const [cameraTarget, setCameraTarget] = useState('resolve'); // 'resolve' | 'inspection'
 
-  // Resolution photo modal state
-  const [afterPhotoPreview, setAfterPhotoPreview] = useState(null);
-  const [isResolving, setIsResolving] = useState(false);
-  const [isAiAuditing, setIsAiAuditing] = useState(false);
-  const [aiAuditResult, setAiAuditResult] = useState(null);
+  // Shared resolution state machine (photo, geofence, AI audit, submit)
+  const resolutionFlow = useResolutionFlow();
+  const {
+    photo: afterPhotoPreview,
+    isResolving,
+    isAiAuditing,
+    auditResult: aiAuditResult,
+    geofenceWarning
+  } = resolutionFlow;
   const cameraInputRef = useRef(null);
   const uploadInputRef = useRef(null);
-
-  const runAiResolutionAudit = async (photoUrl, report) => {
-    if (!photoUrl || !report) {
-      setAiAuditResult(null);
-      return;
-    }
-    setIsAiAuditing(true);
-    try {
-      const res = await auditResolutionPhoto(photoUrl, report);
-      setAiAuditResult(res);
-    } catch (err) {
-      console.warn("AI Resolution Audit error:", err);
-      setAiAuditResult({
-        isValid: true,
-        detectedSubject: `${report.categoryLabel || 'Municipal'} Repair`,
-        reason: "Visual audit heuristic passed.",
-        confidence: "90%"
-      });
-    } finally {
-      setIsAiAuditing(false);
-    }
-  };
 
   // Standalone field inspection photo capture state
   const [inspectionPhotoPreview, setInspectionPhotoPreview] = useState(null);
@@ -115,7 +96,7 @@ export default function WardDashboardView({
         setResourceSuggestions(prev => ({
           ...prev,
           [report.id]: {
-            provider: res.provider || 'Groq Llama 3.3 AI',
+            provider: res.provider || 'Municipal Dispatch Engine',
             ...res.suggestion
           }
         }));
@@ -213,32 +194,7 @@ export default function WardDashboardView({
 
   // Handle Photo Selection with Geo-Fence validation & AI Audit
   const handlePhotoFileChange = (e) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      const reader = new FileReader();
-      reader.onload = (event) => {
-        const dataUrl = event.target.result;
-        setAfterPhotoPreview(dataUrl);
-        runAiResolutionAudit(dataUrl, selectedReportForModal);
-      };
-      reader.readAsDataURL(file);
-
-      if ('geolocation' in navigator && selectedReportForModal?.coords) {
-        navigator.geolocation.getCurrentPosition(
-          (pos) => {
-            const currentCoords = [pos.coords.latitude, pos.coords.longitude];
-            const dist = getDistanceMeters(currentCoords, selectedReportForModal.coords);
-            if (dist > 100) {
-              setGeofenceWarning(`Geo-Fence Notice: Photo captured ~${dist}m from complaint location (100m threshold). Officer verification required.`);
-            } else {
-              setGeofenceWarning(null);
-            }
-          },
-          (err) => console.warn("GPS lookup error:", err),
-          { timeout: 5000 }
-        );
-      }
-    }
+    resolutionFlow.handleFileChange(e, selectedReportForModal);
   };
 
   // Handle Standalone Field Inspection Photo Capture
@@ -257,7 +213,6 @@ export default function WardDashboardView({
   const submitResolutionWithPhoto = async () => {
     if (!selectedReportForModal) return;
 
-    // Strict AI Audit Validation Check
     if (aiAuditResult && !aiAuditResult.isValid) {
       alert(`❌ Resolution Blocked by AI Audit:\n\n${aiAuditResult.reason}\n\nMunicipal audit guidelines strictly prohibit advancing or closing tickets without valid on-site repair evidence.`);
       return;
@@ -268,16 +223,13 @@ export default function WardDashboardView({
       return;
     }
 
-    setIsResolving(true);
-    try {
+    const ok = await resolutionFlow.submit(async (photo) => {
       if (onResolveTicket) {
-        await onResolveTicket(selectedReportForModal.id, afterPhotoPreview);
+        await onResolveTicket(selectedReportForModal.id, photo);
       }
+    });
+    if (ok) {
       setSelectedReportForModal(null);
-      setAfterPhotoPreview(null);
-      setAiAuditResult(null);
-    } finally {
-      setIsResolving(false);
     }
   };
 
@@ -1054,7 +1006,7 @@ export default function WardDashboardView({
                 type="button"
                 onClick={() => {
                   setSelectedReportForModal(null);
-                  setAfterPhotoPreview(null);
+                  resolutionFlow.reset();
                 }}
                 style={{ background: 'none', border: 'none', color: '#CBD5E1', cursor: 'pointer' }}
               >
@@ -1129,11 +1081,11 @@ export default function WardDashboardView({
                               fontWeight: 700,
                               padding: '2px 7px',
                               borderRadius: '999px',
-                              background: currentSuggestion?.provider?.includes('Groq') ? '#EEF2FF' : '#F1F5F9',
-                              color: currentSuggestion?.provider?.includes('Groq') ? '#4F46E5' : '#475569',
-                              border: currentSuggestion?.provider?.includes('Groq') ? '1px solid #C7D2FE' : '1px solid #CBD5E1'
+                              background: currentSuggestion?.provider?.includes('Ollama') ? '#EEF2FF' : '#F1F5F9',
+                              color: currentSuggestion?.provider?.includes('Ollama') ? '#4F46E5' : '#475569',
+                              border: currentSuggestion?.provider?.includes('Ollama') ? '1px solid #C7D2FE' : '1px solid #CBD5E1'
                             }}>
-                              {currentSuggestion?.provider || (isResourceLoading ? 'Calculating...' : 'Groq Llama 3.3')}
+                              {currentSuggestion?.provider || (isResourceLoading ? 'Calculating...' : 'Municipal Dispatch')}
                             </span>
                           </div>
                           <div style={{ fontSize: '0.72rem', color: '#64748B' }}>
@@ -1649,7 +1601,7 @@ export default function WardDashboardView({
                   type="button"
                   onClick={() => {
                     setSelectedReportForModal(null);
-                    setAfterPhotoPreview(null);
+                    resolutionFlow.reset();
                   }}
                   style={{
                     background: '#F1F5F9',
@@ -1841,23 +1793,7 @@ export default function WardDashboardView({
             setInspectionPhotoPreview(dataUrl);
             setShowInspectionModal(true);
           } else {
-            setAfterPhotoPreview(dataUrl);
-            runAiResolutionAudit(dataUrl, selectedReportForModal);
-            if ('geolocation' in navigator && selectedReportForModal?.coords) {
-              navigator.geolocation.getCurrentPosition(
-                (pos) => {
-                  const currentCoords = [pos.coords.latitude, pos.coords.longitude];
-                  const dist = getDistanceMeters(currentCoords, selectedReportForModal.coords);
-                  if (dist > 100) {
-                    setGeofenceWarning(`Geo-Fence Notice: Photo captured ~${dist}m from complaint location (100m threshold). Officer verification required.`);
-                  } else {
-                    setGeofenceWarning(null);
-                  }
-                },
-                (err) => console.warn("GPS lookup error:", err),
-                { timeout: 5000 }
-              );
-            }
+            resolutionFlow.processPhoto(dataUrl, selectedReportForModal);
           }
         }}
       />

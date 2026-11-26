@@ -1,0 +1,17 @@
+services:
+  postgis:
+    image: postgis/postgis:16-3.4
+    container_name: sahayata-postgis
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: sahayata
+      POSTGRES_USER: sahayata
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sahayata_dev_password}
+    ports:
+      - "5432:5432"
+    volumes:
+      - sahayata_pgdata:/var/lib/postgresql/data
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+
+volumes:
+  sahayata_pgdata:

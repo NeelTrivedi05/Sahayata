@@ -139,6 +139,9 @@ export function AuthProvider({ children }) {
       const res = await api.login({ username: identifier, email: identifier, password });
       if (res && res.user) {
         sessionUser = res.user;
+        if (res.token) {
+          sessionStorage.setItem('sahayata_auth_token', res.token);
+        }
       }
     } catch (apiErr) {
       console.warn('Backend API login error or offline, validating with local store:', apiErr.message);
@@ -184,6 +187,7 @@ export function AuthProvider({ children }) {
     setCurrentUser(null);
     localStorage.removeItem('sahayata_auth_user');
     sessionStorage.removeItem('sahayata_auth_user');
+    sessionStorage.removeItem('sahayata_auth_token');
   };
 
   return (

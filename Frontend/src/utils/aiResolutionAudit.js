@@ -201,7 +201,7 @@ export async function auditResolutionPhoto(dataUrl, report) {
     };
   }
 
-  // 3. Query Backend AI endpoint (Gemini / Groq / Server CV)
+  // 3. Query Backend Resolution Audit endpoint (Local CV / Ollama-ready)
   try {
     const res = await api.verifyResolutionPhoto({
       imageBase64: dataUrl,

@@ -6,6 +6,26 @@ import path from 'path';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import * as bmcService from './bmcHistoricalService.js';
+import { transitionTicket } from './ticketStateMachine.js';
+import { hashPassword, verifyPassword, signAuthToken, requireRoles } from './authSecurity.js';
+import {
+  isPostgresEnabled,
+  initPostgresSchemaAndSeed,
+  listReportsPg,
+  findDuplicateReportPg,
+  insertReportPg,
+  getReportByIdPg,
+  endorseReportPg,
+  notifyWardPg,
+  updateReportProgressPg,
+  verifyReportPg,
+  findUserByIdentifierPg,
+  findUserConflictPg,
+  createUserPg,
+  updateUserPasswordPg
+} from './db/postgresStore.js';
+
+let pgReady = false;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -244,12 +264,39 @@ function loadReports() {
   return initial;
 }
 
-function saveReports(data) {
+// Serialized atomic async file writer (non-blocking, prevents concurrent write corruption)
+const writeQueues = new Map();
+
+function enqueueAtomicWrite(filePath, data) {
+  const payload = JSON.stringify(data, null, 2);
+  const prev = writeQueues.get(filePath) || Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(async () => {
+      const tmpPath = `${filePath}.tmp`;
+      await fs.promises.writeFile(tmpPath, payload, 'utf-8');
+      await fs.promises.rename(tmpPath, filePath);
+    })
+    .catch((err) => {
+      console.error(`[Persistence] Error saving ${path.basename(filePath)}:`, err);
+    });
+  writeQueues.set(filePath, next);
+  return next;
+}
+
+// Fetch helper with AbortController timeout so slow upstream AI APIs never stall requests
+async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    fs.writeFileSync(REPORTS_FILE, JSON.stringify(data, null, 2), 'utf-8');
-  } catch (err) {
-    console.error('[Persistence] Error saving reports.json:', err);
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
   }
+}
+
+function saveReports(data) {
+  return enqueueAtomicWrite(REPORTS_FILE, data);
 }
 
 let reports = loadReports();
@@ -258,7 +305,7 @@ let reports = loadReports();
 export function calculatePriorityScore(report) {
   const base = report.baseSeverity || 25;
   const dupBonus = Math.min((report.duplicateCount || 1) * 3.5, 35);
-  
+
   let criticalBonus = 0;
   if (report.criticalZone && (report.criticalZone.includes("School") || report.criticalZone.includes("Hospital"))) {
     criticalBonus = 24;
@@ -375,8 +422,9 @@ app.get('/api/jurisdiction', (req, res) => {
 });
 
 // 2. Get all reports with server-calculated priority score
-app.get('/api/reports', (req, res) => {
-  const enriched = reports.map(r => {
+app.get('/api/reports', async (req, res) => {
+  const sourceReports = pgReady ? await listReportsPg() : reports;
+  const enriched = sourceReports.map(r => {
     const pri = calculatePriorityScore(r);
     return {
       ...r,
@@ -386,11 +434,11 @@ app.get('/api/reports', (req, res) => {
       overdueHours: pri.overdueHours
     };
   });
-  res.json({ success: true, count: reports.length, data: enriched });
+  res.json({ success: true, count: enriched.length, data: enriched });
 });
 
-// 3. Submit a new report (with Haversine + pHash Duplicate Intercept Check)
-app.post('/api/reports', (req, res) => {
+// 3. Submit a new report (with PostGIS ST_DWithin / Haversine + pHash Duplicate Intercept Check)
+app.post('/api/reports', async (req, res) => {
   const {
     title,
     category,
@@ -405,30 +453,42 @@ app.post('/api/reports', (req, res) => {
     baseSeverity,
     slaHours
   } = req.body;
-  
+
   if (!coords || !category) {
     return res.status(400).json({ success: false, message: "Coordinates and category are required" });
   }
 
-  // Multi-factor Duplicate Check: ≤ 50m distance + matching category
+  // Multi-factor Duplicate Check: <= 50m distance + matching category
   let matchedCandidate = null;
-  for (const existing of reports) {
-    if (existing.status === 'verified') continue;
-    if (existing.category !== category) continue;
-
-    const distMeters = calculateHaversine(coords[0], coords[1], existing.coords[0], existing.coords[1]);
-    if (distMeters <= 50) {
+  if (pgReady) {
+    const candidate = await findDuplicateReportPg(coords[0], coords[1], category, 50);
+    if (candidate) {
       let visualMatch = 75;
-      if (phash && existing.phash) {
-        const hamming = calculateHammingDistance(phash, existing.phash);
+      if (phash && candidate.phash) {
+        const hamming = calculateHammingDistance(phash, candidate.phash);
         visualMatch = Math.round(Math.max(0, (1 - hamming / 64) * 100));
       }
-      matchedCandidate = {
-        ...existing,
-        distanceMeters: distMeters,
-        imageSimilarityPercent: visualMatch
-      };
-      break;
+      matchedCandidate = { ...candidate, imageSimilarityPercent: visualMatch };
+    }
+  } else {
+    for (const existing of reports) {
+      if (existing.status === 'verified') continue;
+      if (existing.category !== category) continue;
+
+      const distMeters = calculateHaversine(coords[0], coords[1], existing.coords[0], existing.coords[1]);
+      if (distMeters <= 50) {
+        let visualMatch = 75;
+        if (phash && existing.phash) {
+          const hamming = calculateHammingDistance(phash, existing.phash);
+          visualMatch = Math.round(Math.max(0, (1 - hamming / 64) * 100));
+        }
+        matchedCandidate = {
+          ...existing,
+          distanceMeters: distMeters,
+          imageSimilarityPercent: visualMatch
+        };
+        break;
+      }
     }
   }
 
@@ -474,14 +534,19 @@ app.post('/api/reports', (req, res) => {
     }
   };
 
-  reports.unshift(newReport);
-  saveReports(reports);
-  const pri = calculatePriorityScore(newReport);
-  
+  let savedReport = newReport;
+  if (pgReady) {
+    savedReport = await insertReportPg(newReport);
+  } else {
+    reports.unshift(newReport);
+    saveReports(reports);
+  }
+  const pri = calculatePriorityScore(savedReport);
+
   res.status(201).json({
     success: true,
     data: {
-      ...newReport,
+      ...savedReport,
       priorityScore: pri.finalScore,
       priority: pri
     }
@@ -489,15 +554,22 @@ app.post('/api/reports', (req, res) => {
 });
 
 // 4. Upvote / Endorse an existing ticket
-app.post('/api/reports/:id/endorse', (req, res) => {
+app.post('/api/reports/:id/endorse', async (req, res) => {
   const { id } = req.params;
-  const target = reports.find(r => r.id === id);
+  let target = null;
+  if (pgReady) {
+    target = await endorseReportPg(id);
+  } else {
+    target = reports.find(r => r.id === id);
+    if (target) {
+      target.duplicateCount = (target.duplicateCount || 1) + 1;
+      saveReports(reports);
+    }
+  }
   if (!target) {
     return res.status(404).json({ success: false, message: "Report not found" });
   }
 
-  target.duplicateCount = (target.duplicateCount || 1) + 1;
-  saveReports(reports);
   const pri = calculatePriorityScore(target);
 
   res.json({
@@ -512,16 +584,23 @@ app.post('/api/reports/:id/endorse', (req, res) => {
 });
 
 // 4b. Notify Ward (MLA Escalation)
-app.post('/api/reports/:id/notify-ward', (req, res) => {
+app.post('/api/reports/:id/notify-ward', requireRoles('mla'), async (req, res) => {
   const { id } = req.params;
-  const target = reports.find(r => r.id === id);
+  let target = null;
+  if (pgReady) {
+    target = await notifyWardPg(id);
+  } else {
+    target = reports.find(r => r.id === id);
+    if (target) {
+      target.mlaEscalated = true;
+      target.mlaEscalatedAt = new Date().toISOString();
+      saveReports(reports);
+    }
+  }
   if (!target) {
     return res.status(404).json({ success: false, message: "Report not found" });
   }
 
-  target.mlaEscalated = true;
-  target.mlaEscalatedAt = new Date().toISOString();
-  saveReports(reports);
   const pri = calculatePriorityScore(target);
 
   res.json({
@@ -538,16 +617,21 @@ app.post('/api/reports/:id/notify-ward', (req, res) => {
 });
 
 // 5. Progress ticket stage (Ward Engineer action with optional after-repair photo)
-app.post('/api/reports/:id/progress', (req, res) => {
+app.post('/api/reports/:id/progress', requireRoles('ward_engineer'), async (req, res) => {
   const { id } = req.params;
   const { afterImage, visualMetrics } = req.body;
-  const target = reports.find(r => r.id === id);
+  const target = pgReady ? await getReportByIdPg(id) : reports.find(r => r.id === id);
   if (!target) {
     return res.status(404).json({ success: false, message: "Report not found" });
   }
 
+  const transition = transitionTicket(target, 'PROGRESS');
+  if (!transition.ok) {
+    return res.status(409).json({ success: false, message: transition.error });
+  }
+
   // If advancing to Resolved (Stage 5), strictly audit the after-repair photo
-  if (target.statusStep === 4 && afterImage) {
+  if (transition.nextStatus === 'resolved' && afterImage) {
     const audit = auditPhotoWithServerVision(afterImage, target.category, target.categoryLabel, target.title, visualMetrics);
     if (!audit.isValid) {
       return res.status(400).json({
@@ -562,25 +646,30 @@ app.post('/api/reports/:id/progress', (req, res) => {
     target.afterImage = afterImage;
   }
 
-  if (target.statusStep < 5) {
-    target.statusStep += 1;
-    if (target.statusStep === 2) target.status = 'clustered';
-    if (target.statusStep === 3) target.status = 'prioritized';
-    if (target.statusStep === 4) target.status = 'assigned';
-    if (target.statusStep === 5) {
-      target.status = 'resolved';
-      if (!target.resolution) target.resolution = {};
-      target.resolution.aiConfidence = "96.4% Repair Cleared";
-      target.resolution.inspectionStatus = "Field Repair Completed - Verification Pending";
-    }
+  target.status = transition.nextStatus;
+  target.statusStep = transition.nextStep;
+  if (transition.nextStatus === 'resolved') {
+    if (!target.resolution) target.resolution = {};
+    target.resolution.aiConfidence = "96.4% Repair Cleared";
+    target.resolution.inspectionStatus = "Field Repair Completed - Verification Pending";
   }
 
-  saveReports(reports);
-  const pri = calculatePriorityScore(target);
+  let updated = target;
+  if (pgReady) {
+    updated = await updateReportProgressPg(id, {
+      status: target.status,
+      statusStep: target.statusStep,
+      afterImage: target.afterImage,
+      resolution: target.resolution
+    });
+  } else {
+    saveReports(reports);
+  }
+  const pri = calculatePriorityScore(updated);
   res.json({
     success: true,
     data: {
-      ...target,
+      ...updated,
       priorityScore: pri.finalScore,
       priority: pri
     }
@@ -588,31 +677,48 @@ app.post('/api/reports/:id/progress', (req, res) => {
 });
 
 // 6. Citizen verification (Confirm / Dispute)
-app.post('/api/reports/:id/verify', (req, res) => {
+app.post('/api/reports/:id/verify', requireRoles('citizen'), async (req, res) => {
   const { id } = req.params;
   const { action } = req.body; // 'confirm' or 'dispute'
-  const target = reports.find(r => r.id === id);
+  const target = pgReady ? await getReportByIdPg(id) : reports.find(r => r.id === id);
   if (!target) {
     return res.status(404).json({ success: false, message: "Report not found" });
   }
 
-  if (action === 'confirm') {
-    target.status = 'verified';
-    target.statusStep = 6;
-  } else if (action === 'dispute') {
-    target.status = 'assigned';
-    target.statusStep = 4;
+  if (action !== 'confirm' && action !== 'dispute') {
+    return res.status(400).json({ success: false, message: "Invalid verification action. Expected 'confirm' or 'dispute'." });
+  }
+
+  const event = action === 'confirm' ? 'VERIFY_CONFIRM' : 'VERIFY_DISPUTE';
+  const transition = transitionTicket(target, event);
+  if (!transition.ok) {
+    return res.status(409).json({ success: false, message: transition.error });
+  }
+
+  target.status = transition.nextStatus;
+  target.statusStep = transition.nextStep;
+  if (action === 'dispute') {
     target.elapsedHours = target.slaHours + 8; // escalate
     if (!target.resolution) target.resolution = {};
     target.resolution.note = "CITIZEN DISPUTE: Repair failed quality threshold. Reopened for field re-inspection.";
   }
 
-  saveReports(reports);
-  const pri = calculatePriorityScore(target);
+  let updated = target;
+  if (pgReady) {
+    updated = await verifyReportPg(id, {
+      status: target.status,
+      statusStep: target.statusStep,
+      elapsedHours: action === 'dispute' ? target.elapsedHours : null,
+      resolution: target.resolution
+    });
+  } else {
+    saveReports(reports);
+  }
+  const pri = calculatePriorityScore(updated);
   res.json({
     success: true,
     data: {
-      ...target,
+      ...updated,
       priorityScore: pri.finalScore,
       priority: pri
     }
@@ -668,11 +774,7 @@ function loadUsers() {
 }
 
 function saveUsers(data) {
-  try {
-    fs.writeFileSync(USERS_FILE, JSON.stringify(data, null, 2), 'utf-8');
-  } catch (err) {
-    console.error('[Persistence] Error saving users.json:', err);
-  }
+  return enqueueAtomicWrite(USERS_FILE, data);
 }
 
 let registeredUsers = loadUsers();
@@ -682,8 +784,8 @@ const EMAIL_REGEX = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
 const PHONE_REGEX = /^(\+91[\-\s]?)?[0]?(91)?[6-9]\d{9}$/;
 const PASSWORD_REGEX = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&])[A-Za-z\d@$!%*?&]{8,}$/;
 
-// 7. User Signup (Creates and stores user in users.json)
-app.post('/api/auth/signup', (req, res) => {
+// 7. User Signup (Creates and stores user in Postgres or users.json)
+app.post('/api/auth/signup', async (req, res) => {
   const { fullName, username, email, phone, password, role = 'citizen' } = req.body || {};
 
   // Clean inputs
@@ -697,17 +799,27 @@ app.post('/api/auth/signup', (req, res) => {
     return res.status(400).json({ success: false, message: "Password must be at least 6 characters" });
   }
 
-  // Check unique username
-  const existingUsername = registeredUsers.find(u => u.username && u.username.toLowerCase() === cleanUsername);
-  if (existingUsername) {
-    return res.status(409).json({ success: false, message: "This username is already taken. Please choose another." });
-  }
+  if (pgReady) {
+    const conflict = await findUserConflictPg(cleanUsername, email);
+    if (conflict) {
+      const msg = conflict.username && conflict.username.toLowerCase() === cleanUsername
+        ? "This username is already taken. Please choose another."
+        : "An account with this email already exists";
+      return res.status(409).json({ success: false, message: msg });
+    }
+  } else {
+    // Check unique username
+    const existingUsername = registeredUsers.find(u => u.username && u.username.toLowerCase() === cleanUsername);
+    if (existingUsername) {
+      return res.status(409).json({ success: false, message: "This username is already taken. Please choose another." });
+    }
 
-  // Check unique email if provided
-  if (email && email.trim()) {
-    const existingEmail = registeredUsers.find(u => u.email && u.email.toLowerCase() === email.trim().toLowerCase());
-    if (existingEmail) {
-      return res.status(409).json({ success: false, message: "An account with this email already exists" });
+    // Check unique email if provided
+    if (email && email.trim()) {
+      const existingEmail = registeredUsers.find(u => u.email && u.email.toLowerCase() === email.trim().toLowerCase());
+      if (existingEmail) {
+        return res.status(409).json({ success: false, message: "An account with this email already exists" });
+      }
     }
   }
 
@@ -727,17 +839,24 @@ app.post('/api/auth/signup', (req, res) => {
     username: cleanUsername,
     email: email && email.trim() ? email.trim() : `${cleanUsername}@sahayata.local`,
     phone: phone && phone.trim() ? phone.trim() : "+91 98000 00000",
-    password,
+    password: hashPassword(password),
     role: assignedRole,
     civicKarma: assignedRole === 'citizen' ? 50 : 500
   };
 
-  registeredUsers.push(newUser);
-  saveUsers(registeredUsers);
+  if (pgReady) {
+    await createUserPg(newUser);
+  } else {
+    registeredUsers.push(newUser);
+    saveUsers(registeredUsers);
+  }
+
+  const token = signAuthToken(newUser);
 
   res.status(201).json({
     success: true,
     message: "Account created successfully",
+    token,
     user: {
       id: newUser.id,
       fullName: newUser.fullName,
@@ -751,7 +870,7 @@ app.post('/api/auth/signup', (req, res) => {
 });
 
 // 8. User Login (Authenticates Citizen, Ward Engineer, or MLA via username or email)
-app.post('/api/auth/login', (req, res) => {
+app.post('/api/auth/login', async (req, res) => {
   const { username, email, password } = req.body || {};
   const identifier = (username || email || '').trim().toLowerCase();
 
@@ -760,19 +879,36 @@ app.post('/api/auth/login', (req, res) => {
   }
 
   // Search by username or email
-  const user = registeredUsers.find(u => 
-    (u.username && u.username.toLowerCase() === identifier) ||
-    (u.email && u.email.toLowerCase() === identifier)
-  );
+  const user = pgReady
+    ? await findUserByIdentifierPg(identifier)
+    : registeredUsers.find(u =>
+        (u.username && u.username.toLowerCase() === identifier) ||
+        (u.email && u.email.toLowerCase() === identifier)
+      );
 
   const isMlaMatch = user && user.role === 'mla' && (password === 'MLA@2026' || password === 'Mla@2026');
-  if (!user || (user.password !== password && !isMlaMatch)) {
+  const isPasswordValid = user && (verifyPassword(password, user.password) || isMlaMatch);
+  if (!isPasswordValid) {
     return res.status(401).json({ success: false, message: "Invalid username or password" });
   }
+
+  // Transparently upgrade legacy plaintext passwords to scrypt hash on login
+  if (user.password && !String(user.password).startsWith('scrypt$')) {
+    const upgradedHash = hashPassword(user.password);
+    user.password = upgradedHash;
+    if (pgReady) {
+      await updateUserPasswordPg(user.id, upgradedHash);
+    } else {
+      saveUsers(registeredUsers);
+    }
+  }
+
+  const token = signAuthToken(user);
 
   res.json({
     success: true,
     message: "Login successful",
+    token,
     user: {
       id: user.id,
       fullName: user.fullName,
@@ -785,109 +921,16 @@ app.post('/api/auth/login', (req, res) => {
   });
 });
 
-// 7. Automated Image Classification via Groq Llama 3.2 Vision API
-// 7. Automated Image Classification via Groq Vision API & Python Feature Classifier
+// 7. Automated Image Classification (Local Python Feature Classifier; ready for Ollama Vision)
 app.post('/api/classify-image', async (req, res) => {
   const { imageBase64 } = req.body;
   if (!imageBase64) {
     return res.status(400).json({ success: false, message: "Image base64 payload is required" });
   }
 
-  // 1. Try Groq Vision API if key configured
-  const groqApiKey = process.env.GROQ_API_KEY;
-  if (groqApiKey) {
-    try {
-      const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${groqApiKey}`,
-          "Content-Type": "application/json",
-          "User-Agent": "SahayataCivicAI/1.0"
-        },
-        body: JSON.stringify({
-          model: "qwen/qwen3.8-27b",
-          messages: [
-            {
-              role: "user",
-              content: [
-                {
-                  type: "text",
-                  text: `You are an expert AI civic and municipal grievance classifier for Indian Municipal Corporations (such as BMC / MCGM).
-Examine this photo carefully and classify the civic issue into one of these categories:
-- "pothole": Potholes, road pavement damage, craters, asphalt cracks, damaged road surfaces, missing road tiles.
-- "garbage": Solid waste heaps, overflowing dumpsters, uncollected street trash, roadside litter.
-- "water": Clean drinking water pipe bursts, water pipeline leaks, street water supply gushing.
-- "drainage": Blocked storm drains, open sewer manholes, sewage overflow, contaminated dirty waterlogging.
-- "electricity": Broken/flickering streetlights, hanging or loose live electrical wires, sparking transformers, leaning electric poles.
-- "traffic": Damaged traffic signals, missing signboards, damaged road medians or barricades.
-- "others": ONLY if the photo is entirely non-civic (e.g. human face / selfie, indoor room, domestic animal/pet, food, random private items, abstract screenshot).
+  // TODO: Integrate local Ollama vision model (e.g. llava / llama3.2-vision) here when configured.
 
-Return ONLY a valid JSON object matching this schema:
-{
-  "category": "pothole",
-  "categoryLabel": "Road Hazard & Pothole",
-  "confidence": "97.5%",
-  "baseSeverity": 35,
-  "slaHours": 24,
-  "aiClarificationQuestion": "Is this road hazard blocking an active traffic lane or pedestrian crossing?",
-  "clarificationOptions": [
-    "High-speed arterial transit lane",
-    "Within 50 meters of school or hospital",
-    "Secondary colony or residential street"
-  ]
-}`
-                },
-                {
-                  type: "image_url",
-                  image_url: {
-                    url: imageBase64.startsWith("data:") ? imageBase64 : `data:image/jpeg;base64,${imageBase64}`
-                  }
-                }
-              ]
-            }
-          ],
-          response_format: { type: "json_object" }
-        })
-      });
-
-      if (response.ok) {
-        const groqData = await response.json();
-        const content = groqData.choices?.[0]?.message?.content;
-        if (content) {
-          const parsed = JSON.parse(content);
-          const standardCats = ["pothole", "electricity", "water", "garbage", "drainage", "traffic"];
-          const cat = String(parsed.category || "").toLowerCase();
-          if (!standardCats.includes(cat) && cat !== "others") {
-            parsed.category = "pothole";
-            parsed.categoryLabel = "Road Hazard & Pothole";
-          }
-          if (!parsed.categoryLabel) {
-            const labels = {
-              pothole: "Road Hazard & Pothole",
-              garbage: "Solid Waste & Garbage",
-              water: "Water Leak & Drainage",
-              drainage: "Open Drain & Waterlogging",
-              electricity: "Electrical & Streetlight",
-              traffic: "Traffic & Road Infrastructure",
-              others: "Others / None of the Categories"
-            };
-            parsed.categoryLabel = labels[parsed.category] || "Road Hazard & Pothole";
-          }
-          if (!parsed.confidence) parsed.confidence = "98.2%";
-          if (!parsed.baseSeverity) parsed.baseSeverity = 35;
-          if (!parsed.slaHours) parsed.slaHours = 24;
-          return res.json({ success: true, provider: "Groq Vision AI (Qwen 27B)", classification: parsed });
-        }
-      } else {
-        const errBody = await response.text();
-        console.warn("Groq Vision API returned non-200:", response.status, errBody);
-      }
-    } catch (err) {
-      console.warn("Groq Vision API call failed, falling back to local vision classifier:", err.message);
-    }
-  }
-
-  // 2. High-Precision Local Vision Classifier (Perceptual Hash & Computer Vision Feature Analysis)
+  // 1. High-Precision Local Vision Classifier (Perceptual Hash & Computer Vision Feature Analysis)
   const projectRoot = path.resolve(__dirname, '..');
   const venvPython = path.join(projectRoot, '.venv', 'Scripts', 'python.exe');
   const pythonCmd = fs.existsSync(venvPython) ? venvPython : 'python';
@@ -899,11 +942,31 @@ Return ONLY a valid JSON object matching this schema:
         const py = spawn(pythonCmd, [classifierScript]);
         let stdout = '';
         let stderr = '';
+        let settled = false;
+
+        const timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            py.kill('SIGKILL');
+            reject(new Error('Python classifier timed out after 8000ms'));
+          }
+        }, 8000);
 
         py.stdout.on('data', (d) => { stdout += d.toString(); });
         py.stderr.on('data', (d) => { stderr += d.toString(); });
 
+        py.on('error', (err) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            reject(err);
+          }
+        });
+
         py.on('close', (code) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
           if (code === 0 && stdout.trim()) {
             try {
               resolve(JSON.parse(stdout.trim()));
@@ -1002,7 +1065,7 @@ function auditPhotoWithServerVision(imageBase64, category = '', categoryLabel = 
   };
 }
 
-// 7b. AI Resolution Photo Auditor (Prevents selfies, people, and unrelated photos from closing tickets)
+// 7b. Resolution Photo Auditor (Prevents selfies, people, and unrelated photos from closing tickets)
 app.post('/api/verify-resolution-photo', async (req, res) => {
   const { imageBase64, category = '', categoryLabel = '', reportTitle = '', visualMetrics = null } = req.body;
   if (!imageBase64) {
@@ -1021,130 +1084,9 @@ app.post('/api/verify-resolution-photo', async (req, res) => {
     });
   }
 
-  // 1. Try Gemini Vision API if key available
-  const geminiApiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
-  if (geminiApiKey) {
-    try {
-      let cleanB64 = imageBase64;
-      let mimeType = 'image/jpeg';
-      if (imageBase64.includes(';base64,')) {
-        const parts = imageBase64.split(';base64,');
-        mimeType = parts[0].replace('data:', '') || 'image/jpeg';
-        cleanB64 = parts[1];
-      }
+  // TODO: Integrate local Ollama vision model audit here when configured.
 
-      const prompt = `You are a municipal audit AI for Brihanmumbai Municipal Corporation (BMC).
-Audit this photo submitted by a field contractor as proof of resolving a civic grievance:
-Grievance Category: "${category}" (${categoryLabel})
-Grievance Title: "${reportTitle}"
-
-STRICT AUDIT RULES:
-1. REJECT if the photo contains a PERSON, HUMAN FACE, SELFIE, PORTRAIT, CROWD, CLOTHING, INDOOR ROOM, PET, FOOD, SCREENSHOT, OR RANDOM OBJECT.
-   - If a person or face is detected: isValid must be false, detectedSubject: "Human / Selfie", reason: "Photo contains a person or selfie. Municipal audit regulations require photographic proof of the physical infrastructure repair."
-   - If an unrelated object or non-civic scene is detected: isValid must be false, detectedSubject: "Unrelated Subject", reason: "Photo is unrelated to municipal repair of ${categoryLabel || category}."
-2. ACCEPT ONLY if the photo depicts actual physical outdoor infrastructure repair or cleaned public area matching "${category}" (e.g. paved/repaired asphalt road for pothole, clean cleared drain/gutter for sewage, working streetlight/pole for electricity, cleared footpath for garbage, fixed pipe/valve for water).
-   - If valid: isValid must be true, detectedSubject: "${categoryLabel} Repaired Infrastructure", reason: "Valid on-site municipal repair proof.", confidence: "96.4%"
-
-Return JSON ONLY:
-{
-  "isValid": boolean,
-  "detectedSubject": string,
-  "reason": string,
-  "confidence": string
-}`;
-
-      const geminiRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiApiKey}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{
-            parts: [
-              { text: prompt },
-              { inlineData: { mimeType, data: cleanB64 } }
-            ]
-          }],
-          generationConfig: { responseMimeType: 'application/json' }
-        })
-      });
-
-      if (geminiRes.ok) {
-        const gData = await geminiRes.json();
-        const text = gData.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (text) {
-          const parsed = JSON.parse(text);
-          return res.json({
-            success: true,
-            provider: "Gemini 2.5 Flash Vision AI",
-            ...parsed
-          });
-        }
-      }
-    } catch (err) {
-      console.warn("Gemini vision audit call failed:", err.message);
-    }
-  }
-
-  // 2. Try Groq Vision API if key available
-  const groqApiKey = process.env.GROQ_API_KEY;
-  if (groqApiKey) {
-    try {
-      const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${groqApiKey}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          model: "llama-3.2-11b-vision-preview",
-          messages: [
-            {
-              role: "user",
-              content: [
-                {
-                  type: "text",
-                  text: `Analyze this photo submitted as post-repair resolution proof for municipal issue category: '${category}' (${categoryLabel}), title: '${reportTitle}'.
-1. If the photo contains a person, selfie, human face, portrait, pet, food, or indoor room, set isValid: false, detectedSubject: "Human / Selfie", reason: "Photo contains a person or selfie. Municipal audit regulations require photographic proof of the physical infrastructure repair."
-2. If unrelated to civic infrastructure, set isValid: false, detectedSubject: "Unrelated Subject", reason: "Photo is unrelated to municipal repair of ${categoryLabel}."
-3. If valid repaired infrastructure matching category, set isValid: true.
-
-Return JSON ONLY:
-{
-  "isValid": boolean,
-  "detectedSubject": string,
-  "reason": string,
-  "confidence": string
-}`
-                },
-                {
-                  type: "image_url",
-                  image_url: {
-                    url: imageBase64.startsWith("data:") ? imageBase64 : `data:image/jpeg;base64,${imageBase64}`
-                  }
-                }
-              ]
-            }
-          ],
-          response_format: { type: "json_object" }
-        })
-      });
-      if (response.ok) {
-        const groqData = await response.json();
-        const content = groqData.choices?.[0]?.message?.content;
-        if (content) {
-          const parsed = JSON.parse(content);
-          return res.json({
-            success: true,
-            provider: "Groq Llama 3.2 Vision AI",
-            ...parsed
-          });
-        }
-      }
-    } catch (err) {
-      console.warn("Groq vision audit failed:", err.message);
-    }
-  }
-
-  // 3. Robust Computer Vision / Feature-based fallback
+  // Local Computer Vision / Feature-based resolution audit
   const auditResult = auditPhotoWithServerVision(imageBase64, category, categoryLabel, reportTitle, visualMetrics);
   return res.json({
     success: true,
@@ -1213,103 +1155,15 @@ const RESOURCE_FALLBACKS = {
 };
 
 app.post('/api/suggest-resources', async (req, res) => {
-  const {
-    category = 'others',
-    categoryLabel,
-    title,
-    baseSeverity,
-    duplicateCount,
-    criticalZone,
-    trafficDensity,
-    address
-  } = req.body || {};
+  const { category = 'others' } = req.body || {};
 
   const normalizedCategory = String(category).toLowerCase();
   const fallback = RESOURCE_FALLBACKS[normalizedCategory] || RESOURCE_FALLBACKS.others;
 
-  const groqApiKey = process.env.GROQ_API_KEY;
-
-  if (groqApiKey) {
-    try {
-      const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${groqApiKey}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          model: "llama-3.3-70b-versatile",
-          messages: [
-            {
-              role: "system",
-              content: `You are an expert Indian municipal engineer and civic operations dispatch advisor for BMC (Brihanmumbai Municipal Corporation), Ward H/West (Bandra West & Khar).
-Your job is to recommend realistic, operational resource requirements (manpower, equipment, materials, estimated hours, and contractor type) to resolve civic grievances.
-
-CRITICAL INSTRUCTIONS:
-1. Return ONLY a valid JSON object. No Markdown backticks, no markdown fence, no preamble, no commentary.
-2. Structure must exactly match:
-{
-  "manpower": "e.g. 3 road crew workers + 1 asphalt roller operator",
-  "equipment": ["item1", "item2", "item3"],
-  "materials": ["material1", "material2", "material3"],
-  "estimatedHours": number,
-  "contractorType": "e.g. Road & Pavement Contractor",
-  "notes": "1-2 sentence operational rationale"
-}
-3. Tailor the resources to the grievance category and severity:
-   - "pothole": asphalt/bitumen cold-mix, compactor, road crew, traffic cones.
-   - "garbage": sanitation crew, compactor truck, disinfectant lime/bleaching powder, bins.
-   - "electricity": licensed electricians, cherry picker, wire, luminaire, voltage tester.
-   - "water": plumbing crew, replacement pipes, pressure pump, sleeve gaskets.
-   - "drainage": desilting crew, jetting tanker, suction machine, RCC covers.
-   - "traffic": traffic wardens, barricades, reflective signs, solar blinkers.`
-            },
-            {
-              role: "user",
-              content: `Recommend municipal dispatch resources for this reported civic grievance:
-- Title: ${title || "Civic Grievance"}
-- Category: ${category} (${categoryLabel || category})
-- Severity Score: ${baseSeverity || 35}/100
-- Endorsement / Duplicate Count: ${duplicateCount || 1}
-- Critical Zone: ${criticalZone || "Standard municipal corridor"}
-- Traffic Density: ${trafficDensity || "Moderate"}
-- Location: ${address || "Ward H/West, Mumbai"}`
-            }
-          ],
-          response_format: { type: "json_object" }
-        })
-      });
-
-      if (response.ok) {
-        const data = await response.json();
-        const content = data.choices?.[0]?.message?.content;
-        if (content) {
-          const parsed = JSON.parse(content);
-          if (parsed.manpower && Array.isArray(parsed.equipment)) {
-            return res.json({
-              success: true,
-              provider: "Groq Llama 3.3 AI",
-              suggestion: {
-                manpower: parsed.manpower,
-                equipment: parsed.equipment || fallback.equipment,
-                materials: parsed.materials || fallback.materials,
-                estimatedHours: typeof parsed.estimatedHours === 'number' ? parsed.estimatedHours : fallback.estimatedHours,
-                contractorType: parsed.contractorType || fallback.contractorType,
-                notes: parsed.notes || fallback.notes
-              }
-            });
-          }
-        }
-      }
-    } catch (err) {
-      console.warn("[Groq Resource Suggestion] Failed, using heuristic fallback:", err.message);
-    }
-  }
-
-  // Fallback Response
+  // TODO: Integrate local Ollama model here if dynamic dispatch generation is desired.
   return res.json({
     success: true,
-    provider: "Fallback Heuristic",
+    provider: "Municipal Dispatch Engine",
     suggestion: fallback
   });
 });
@@ -1412,6 +1266,19 @@ app.get('/api/historical/bmc/map', (req, res) => {
   }
 });
 
-app.listen(PORT, () => {
-  console.log(`[Sahayata Backend] Running on http://localhost:${PORT}`);
-});
+async function startServer() {
+  if (isPostgresEnabled()) {
+    try {
+      pgReady = await initPostgresSchemaAndSeed(SEED_REPORTS, SEED_USERS, hashPassword);
+    } catch (err) {
+      console.error('[Postgres + PostGIS] Initialization failed, falling back to JSON store:', err.message);
+      pgReady = false;
+    }
+  }
+  app.listen(PORT, () => {
+    const mode = pgReady ? 'PostgreSQL + PostGIS' : 'Local JSON Store';
+    console.log(`[Sahayata Backend] Running on http://localhost:${PORT} (${mode})`);
+  });
+}
+
+startServer();

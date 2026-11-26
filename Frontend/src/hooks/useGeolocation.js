@@ -1,23 +1,57 @@
-import { useState, useCallback } from 'react';
+import { useReducer, useCallback } from 'react';
+
+const INITIAL_GEO_STATE = {
+  status: 'idle', // 'idle' | 'loading' | 'success' | 'error'
+  coords: null,
+  accuracyMeters: null,
+  address: '',
+  error: null
+};
+
+function geoReducer(state, action) {
+  switch (action.type) {
+    case 'REQUEST_START':
+      return { ...state, status: 'loading', error: null };
+    case 'COORDS_ACQUIRED':
+      return {
+        ...state,
+        coords: action.coords,
+        accuracyMeters: action.accuracyMeters
+      };
+    case 'RESOLVE_SUCCESS':
+      return {
+        ...state,
+        status: 'success',
+        address: action.address,
+        error: null
+      };
+    case 'REQUEST_ERROR':
+      return { ...state, status: 'error', error: action.error };
+    case 'SET_COORDS':
+      return { ...state, coords: action.coords };
+    case 'SET_ADDRESS':
+      return { ...state, address: action.address };
+    default:
+      return state;
+  }
+}
 
 /**
  * Custom React Hook for browser Location Access (GPS) + Reverse Geocoding
  */
 export function useGeolocation() {
-  const [coords, setCoords] = useState(null); // [lat, lng]
-  const [accuracyMeters, setAccuracyMeters] = useState(null);
-  const [address, setAddress] = useState('');
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState(null);
+  const [state, dispatch] = useReducer(geoReducer, INITIAL_GEO_STATE);
+
+  const setCoords = useCallback((coords) => dispatch({ type: 'SET_COORDS', coords }), []);
+  const setAddress = useCallback((address) => dispatch({ type: 'SET_ADDRESS', address }), []);
 
   const requestLocation = useCallback(() => {
     if (!navigator.geolocation) {
-      setError('Geolocation is not supported by your browser.');
+      dispatch({ type: 'REQUEST_ERROR', error: 'Geolocation is not supported by your browser.' });
       return;
     }
 
-    setLoading(true);
-    setError(null);
+    dispatch({ type: 'REQUEST_START' });
 
     navigator.geolocation.getCurrentPosition(
       async (position) => {
@@ -25,22 +59,16 @@ export function useGeolocation() {
         const lng = position.coords.longitude;
         const accuracy = Math.round(position.coords.accuracy);
 
-        setCoords([lat, lng]);
-        setAccuracyMeters(accuracy);
+        dispatch({ type: 'COORDS_ACQUIRED', coords: [lat, lng], accuracyMeters: accuracy });
 
         // Reverse geocoding via OpenStreetMap Nominatim
         try {
           const res = await fetch(
             `https://nominatim.openstreetmap.org/reverse?lat=${lat}&lon=${lng}&format=json`,
-            {
-              headers: {
-                'Accept-Language': 'en'
-              }
-            }
+            { headers: { 'Accept-Language': 'en' } }
           );
           if (res.ok) {
             const data = await res.json();
-            // Format a clean, concise Indian address
             const addr = data.address || {};
             const road = addr.road || addr.pedestrian || addr.suburb || '';
             const neighbourhood = addr.neighbourhood || addr.residential || '';
@@ -48,27 +76,27 @@ export function useGeolocation() {
             const postcode = addr.postcode ? ` - ${addr.postcode}` : '';
 
             const formatted = [road, neighbourhood, city].filter(Boolean).join(', ') + postcode;
-            setAddress(formatted || data.display_name || `${lat.toFixed(4)}° N, ${lng.toFixed(4)}° E`);
+            dispatch({
+              type: 'RESOLVE_SUCCESS',
+              address: formatted || data.display_name || `${lat.toFixed(4)}° N, ${lng.toFixed(4)}° E`
+            });
           } else {
-            setAddress(`${lat.toFixed(4)}° N, ${lng.toFixed(4)}° E`);
+            dispatch({ type: 'RESOLVE_SUCCESS', address: `${lat.toFixed(4)}° N, ${lng.toFixed(4)}° E` });
           }
         } catch (e) {
-          setAddress(`${lat.toFixed(4)}° N, ${lng.toFixed(4)}° E`);
-        } finally {
-          setLoading(false);
+          dispatch({ type: 'RESOLVE_SUCCESS', address: `${lat.toFixed(4)}° N, ${lng.toFixed(4)}° E` });
         }
       },
       (err) => {
-        setLoading(false);
+        let message = 'Unable to acquire GPS location.';
         if (err.code === err.PERMISSION_DENIED) {
-          setError('Location access was denied. Please allow GPS permission in your browser URL bar.');
+          message = 'Location access was denied. Please allow GPS permission in your browser URL bar.';
         } else if (err.code === err.POSITION_UNAVAILABLE) {
-          setError('GPS position is currently unavailable.');
+          message = 'GPS position is currently unavailable.';
         } else if (err.code === err.TIMEOUT) {
-          setError('Location request timed out. Please try again.');
-        } else {
-          setError('Unable to acquire GPS location.');
+          message = 'Location request timed out. Please try again.';
         }
+        dispatch({ type: 'REQUEST_ERROR', error: message });
       },
       {
         enableHighAccuracy: true,
@@ -79,13 +107,14 @@ export function useGeolocation() {
   }, []);
 
   return {
-    coords,
+    status: state.status,
+    coords: state.coords,
     setCoords,
-    accuracyMeters,
-    address,
+    accuracyMeters: state.accuracyMeters,
+    address: state.address,
     setAddress,
-    loading,
-    error,
+    loading: state.status === 'loading',
+    error: state.error,
     requestLocation
   };
 }

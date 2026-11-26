@@ -29,16 +29,16 @@ SEED_REGISTRY = [
         "name": "SEED-2",
         "phash": "8c8e068edee8b13b",
         "dhash": "e56ede2370fcc2cb",
-        "category": "garbage",
-        "categoryLabel": "Solid Waste & Garbage",
+        "category": "drainage",
+        "categoryLabel": "Open Drain & Waterlogging",
         "confidence": "98.2%",
-        "baseSeverity": 28,
-        "slaHours": 12,
-        "aiClarificationQuestion": "Does this garbage accumulation block pedestrian pathways or attract stray animals?",
+        "baseSeverity": 38,
+        "slaHours": 24,
+        "aiClarificationQuestion": "Is the drain missing an iron manhole cover or experiencing stagnant overflow?",
         "clarificationOptions": [
-            "Completely blocks pedestrian footpath",
-            "Spilling onto vehicle traffic lane",
-            "Overfilled public bin with surrounding litter"
+            "Missing / collapsed manhole cover (Severe Fall Hazard)",
+            "Blocked storm drain causing foul stagnant waterlogging",
+            "Broken RCC drain slab along footpath"
         ]
     },
     {
@@ -61,9 +61,25 @@ SEED_REGISTRY = [
         "name": "SEED-4",
         "phash": "995a8a169e1ccece",
         "dhash": "7999933a769a3ec2",
+        "category": "garbage",
+        "categoryLabel": "Solid Waste & Garbage",
+        "confidence": "98.5%",
+        "baseSeverity": 28,
+        "slaHours": 12,
+        "aiClarificationQuestion": "Does this garbage accumulation block pedestrian pathways or attract stray animals?",
+        "clarificationOptions": [
+            "Completely blocks pedestrian footpath",
+            "Spilling onto vehicle traffic lane",
+            "Overfilled public bin with surrounding litter"
+        ]
+    },
+    {
+        "name": "SEED-5",
+        "phash": "90c4c1b6f0cf3e4e",
+        "dhash": "b0d067d89c3cf0d1",
         "category": "water",
         "categoryLabel": "Water Leak & Drainage",
-        "confidence": "98.5%",
+        "confidence": "98.4%",
         "baseSeverity": 32,
         "slaHours": 18,
         "aiClarificationQuestion": "Is this a municipal clean drinking water supply line burst or sewage seepage?",
@@ -71,22 +87,6 @@ SEED_REGISTRY = [
             "High-pressure clean water supply pipeline burst",
             "Underground distribution joint leakage",
             "Surface valve box overflow"
-        ]
-    },
-    {
-        "name": "SEED-5",
-        "phash": "90c4c1b6f0cf3e4e",
-        "dhash": "b0d067d89c3cf0d1",
-        "category": "drainage",
-        "categoryLabel": "Open Drain & Waterlogging",
-        "confidence": "97.4%",
-        "baseSeverity": 38,
-        "slaHours": 24,
-        "aiClarificationQuestion": "Is the drain missing an iron manhole cover or experiencing stagnant overflow?",
-        "clarificationOptions": [
-            "Missing / collapsed manhole cover (Severe Fall Hazard)",
-            "Blocked storm drain causing foul stagnant waterlogging",
-            "Broken RCC drain slab along footpath"
         ]
     }
 ]
